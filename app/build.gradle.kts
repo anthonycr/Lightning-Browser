@@ -121,7 +121,7 @@ androidComponents {
 dependencies {
     val robolectric = "4.18.1"
     val mezzanineVersion = "2.5.0"
-    val daggerVersion = "2.60.1"
+    val daggerVersion = "2.61"
     val kotlin = "2.4.21"
     val datastore = "1.3.0"
     val coil = "3.6.3"
