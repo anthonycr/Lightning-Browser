@@ -6,10 +6,10 @@ plugins {
     id("com.anthonycr.plugins.mezzanine") version "2.5.0"
     id("com.autonomousapps.dependency-analysis") version "3.21.0"
     id("com.squareup.sort-dependencies") version "0.21.0"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.4.21"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
     id("com.anthonycr.plugins.mockingbird") version "3.5.0"
     id("app.cash.licensee") version "1.14.1"
-    id("org.jetbrains.kotlin.plugin.serialization") version "2.4.21"
+    id("org.jetbrains.kotlin.plugin.serialization") version "2.5.0"
 }
 
 android {
@@ -122,7 +122,7 @@ dependencies {
     val robolectric = "4.18.1"
     val mezzanineVersion = "2.5.0"
     val daggerVersion = "2.61"
-    val kotlin = "2.4.21"
+    val kotlin = "2.5.0"
     val datastore = "1.3.0"
     val coil = "3.6.3"
     val coroutines = "1.11.0"
