@@ -124,7 +124,7 @@ dependencies {
     val daggerVersion = "2.61"
     val kotlin = "2.4.21"
     val datastore = "1.3.0"
-    val coil = "3.6.3"
+    val coil = "3.7.0"
     val coroutines = "1.11.0"
     val leakcanary = "2.14"
     val lifecycle = "2.11.1"
