@@ -2,7 +2,7 @@ import app.cash.licensee.SpdxId
 
 plugins {
     id("com.android.application")
-    id("com.google.devtools.ksp") version "2.3.14"
+    id("com.google.devtools.ksp") version "2.3.15"
     id("com.anthonycr.plugins.mezzanine") version "2.5.0"
     id("com.autonomousapps.dependency-analysis") version "3.21.0"
     id("com.squareup.sort-dependencies") version "0.21.0"
