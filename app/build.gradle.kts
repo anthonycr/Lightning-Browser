@@ -155,7 +155,7 @@ dependencies {
     implementation("androidx.datastore:datastore-core:$datastore")
     implementation("androidx.datastore:datastore-preferences:$datastore")
     implementation("androidx.datastore:datastore-preferences-core:$datastore")
-    implementation("androidx.fragment:fragment:1.9.1")
+    implementation("androidx.fragment:fragment:1.9.2")
     implementation("androidx.lifecycle:lifecycle-common:$lifecycle")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:$lifecycle")
     implementation("androidx.palette:palette:1.1.0")
