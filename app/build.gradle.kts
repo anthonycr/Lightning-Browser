@@ -132,7 +132,7 @@ dependencies {
     val appcompat = "1.8.0"
 
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
-    implementation("androidx.activity:activity:1.13.0")
+    implementation("androidx.activity:activity:1.13.1")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.annotation:annotation:1.11.0")
     implementation("androidx.appcompat:appcompat:$appcompat")
