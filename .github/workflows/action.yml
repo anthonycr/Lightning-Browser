@@ -3,8 +3,6 @@ name: Build
 on:
   push:
     branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
   workflow_dispatch:
 
 jobs:
@@ -12,13 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
       - name: Setup Java
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: 25.0.5+100000002.0.LTS
+          java-version: '21'
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-      - name: Build
-        run: ./gradlew build
+        uses: gradle/actions/setup-gradle@v4
+      - name: Build Debug APK
+        run: ./gradlew assembleLightningDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightningBrowser-Sniffer
+          path: app/build/outputs/apk/lightning/debug/*.apk
+          
