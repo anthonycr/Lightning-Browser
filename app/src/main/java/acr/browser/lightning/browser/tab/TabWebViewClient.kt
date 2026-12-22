@@ -164,6 +164,7 @@ class TabWebViewClient @AssistedInject constructor(
 
     override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
+        VideoGrabberHelper.clear()
         updateUrl(url)
         tabCoroutineScope.launch {
             startedSharedFlow.emit(Unit)
@@ -324,6 +325,7 @@ class TabWebViewClient @AssistedInject constructor(
         view: WebView,
         request: WebResourceRequest
     ): WebResourceResponse? {
+        VideoGrabberHelper.checkAndNotify(view, request)
         if (shouldBlockRequest(currentUrl, request.url)) {
             val empty = ByteArrayInputStream(emptyResponseByteArray)
             return WebResourceResponse(BLOCKED_RESPONSE_MIME_TYPE, BLOCKED_RESPONSE_ENCODING, empty)
@@ -369,5 +371,83 @@ class TabWebViewClient @AssistedInject constructor(
 
         private const val BLOCKED_RESPONSE_MIME_TYPE = "text/plain"
         private const val BLOCKED_RESPONSE_ENCODING = "utf-8"
+    }
+}
+
+object VideoGrabberHelper {
+    private val capturedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+    private val capturedList = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private var lastDialogTime = 0L
+
+    fun clear() {
+        capturedHeaders.clear()
+        capturedList.clear()
+        lastDialogTime = 0L
+    }
+
+    fun checkAndNotify(view: WebView, request: WebResourceRequest) {
+        val url = request.url.toString()
+        val lower = url.lowercase()
+
+        if ((lower.contains(".mp4") || lower.contains(".m3u8")) && !lower.contains("init.mp4")) {
+            if (!capturedHeaders.containsKey(url)) {
+                capturedHeaders[url] = request.requestHeaders ?: emptyMap()
+                capturedList.add(url)
+
+                view.post {
+                    val now = System.currentTimeMillis()
+                    if (now - lastDialogTime > 4000) {
+                        lastDialogTime = now
+                        showDownloadDialog(view)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showDownloadDialog(view: WebView) {
+        val context = view.context ?: return
+        if (capturedList.isEmpty()) return
+
+        val snapshot = synchronized(capturedList) { capturedList.toList() }
+        val items = snapshot.mapIndexed { index, url ->
+            val tag = if (url.lowercase().contains(".m3u8")) "[M3U8]" else "[MP4]"
+            "${index + 1}. $tag $url"
+        }.toTypedArray()
+
+        val rawTitle = view.title?.replace(Regex("[\\\\/:*?\\"<>|]"), "_")?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: "Lightning_Video"
+
+        android.app.AlertDialog.Builder(context)
+            .setTitle("Video Terdeteksi (${items.size})")
+            .setItems(items) { _, which ->
+                val chosenUrl = snapshot[which]
+                startOnePackageDownload(context, chosenUrl, rawTitle, which + 1)
+            }
+            .setNeutralButton("Hapus Daftar") { _, _ -> clear() }
+            .setNegativeButton("Tutup", null)
+            .show()
+    }
+
+    private fun startOnePackageDownload(context: android.content.Context, url: String, title: String, index: Int) {
+        try {
+            val req = android.app.DownloadManager.Request(Uri.parse(url))
+            capturedHeaders[url]?.forEach { (key, value) -> req.addRequestHeader(key, value) }
+            val cookie = android.webkit.CookieManager.getInstance().getCookie(url)
+            if (!cookie.isNullOrEmpty()) req.addRequestHeader("Cookie", cookie)
+
+            val ext = if (url.lowercase().contains(".m3u8")) ".m3u8" else ".mp4"
+            val fileName = "${title}_$index$ext"
+
+            req.setTitle(fileName)
+            req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
+
+            val dm = context.getSystemService(android.content.Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
+            dm?.enqueue(req)
+            android.widget.Toast.makeText(context, "Mengunduh: $fileName", android.widget.Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(context, "Gagal unduh: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 }
