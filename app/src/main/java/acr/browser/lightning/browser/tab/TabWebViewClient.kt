@@ -415,7 +415,7 @@ object VideoGrabberHelper {
             "${index + 1}. $tag $url"
         }.toTypedArray()
 
-        val rawTitle = view.title?.replace(Regex("[\\\\/:*?\\"<>|]"), "_")?.trim()
+        val rawTitle = view.title?.replace(Regex("[^a-zA-Z0-9._-]"), "_")?.trim()
             ?.takeIf { it.isNotEmpty() } ?: "Lightning_Video"
 
         android.app.AlertDialog.Builder(context)
