@@ -1,9 +1,13 @@
 package acr.browser.lightning.browser.tab
 
+import android.Manifest
+import android.app.Activity
 import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -12,6 +16,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -19,6 +24,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.widget.Button
@@ -27,89 +33,373 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.util.Clock
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.transformer.Composition
-import androidx.media3.transformer.DefaultDecoderFactory
-import androidx.media3.transformer.ExoPlayerAssetLoader
-import androidx.media3.transformer.ExportException
-import androidx.media3.transformer.ExportResult
-import androidx.media3.transformer.Transformer
+import androidx.core.content.ContextCompat
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.ReturnCode
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.permissionx.guolindev.PermissionX
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URISyntaxException
+import java.net.URL
+import java.nio.charset.StandardCharsets
 import java.util.Collections
-import java.util.concurrent.ConcurrentHashMap
+import java.util.LinkedHashMap
+import java.util.WeakHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 data class CapturedMedia(
     val url: String,
     val headers: Map<String, String>,
     val isHls: Boolean,
+    val isDash: Boolean = false,
+    val resolution: String? = null,
+    val mimeType: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 
 object VideoGrabberHelper {
-    private val capturedMap = ConcurrentHashMap<String, CapturedMedia>()
-    private val capturedList = Collections.synchronizedList(mutableListOf<CapturedMedia>())
+    private val lock = Any()
+    private val capturedMap = LinkedHashMap<String, CapturedMedia>()
+    private val installedBridges = Collections.synchronizedMap(WeakHashMap<WebView, Boolean>())
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "lightning-video-grabber").apply { isDaemon = true }
+    }
     private var currentFabRef: WeakReference<TextView>? = null
+    private var activeWebViewRef: WeakReference<WebView>? = null
     private const val CHANNEL_ID = "lightning_video_grabber_channel"
     private const val FAB_TAG = "LIGHTNING_VIDEO_GRABBER_FAB"
+    private const val JS_BRIDGE_NAME = "LightningVideoGrabber"
 
     fun clear() {
-        capturedMap.clear()
-        capturedList.clear()
+        synchronized(lock) {
+            capturedMap.clear()
+        }
         Handler(Looper.getMainLooper()).post {
             currentFabRef?.get()?.visibility = View.GONE
         }
     }
 
     fun getCapturedList(): List<CapturedMedia> {
-        return synchronized(capturedList) { capturedList.toList() }
+        return synchronized(lock) { capturedMap.values.toList() }
     }
 
     fun checkAndNotify(view: WebView, request: WebResourceRequest) {
         val url = request.url.toString()
-        val lower = url.lowercase()
+        val requestHeaders = request.requestHeaders.toMap()
+        if (!isHttpUrl(url) || isIgnoredSegment(url)) return
 
-        val isVideo = (lower.contains(".mp4") || lower.contains(".m3u8")) &&
-            !lower.contains("init.mp4") &&
-            !lower.endsWith(".ts") &&
-            !lower.endsWith(".m4s")
-
-        if (isVideo && !capturedMap.containsKey(url)) {
-            val isHls = lower.contains(".m3u8")
-            val headers = request.requestHeaders ?: emptyMap()
-            val item = CapturedMedia(url = url, headers = headers, isHls = isHls)
-
-            capturedMap[url] = item
-            capturedList.add(item)
-
-            view.post {
-                updateFloatingButton(view)
+        val path = Uri.parse(url).path.orEmpty().lowercase()
+        val knownMime = mimeFromUrl(path)
+        if (knownMime != null) {
+            captureCandidate(view, url, requestHeaders, knownMime)
+        } else if (shouldProbe(url, requestHeaders)) {
+            ioExecutor.execute {
+                val mime = probeContentType(url, requestHeaders) ?: return@execute
+                if (isSupportedMime(mime)) {
+                    captureCandidate(view, url, requestHeaders, mime)
+                }
             }
         }
     }
 
-    private fun updateFloatingButton(webView: WebView) {
-        val count = capturedList.size
-        val rootContent = webView.rootView?.findViewById<ViewGroup>(android.R.id.content) ?: return
+    @android.annotation.SuppressLint("JavascriptInterface")
+    fun scanPage(view: WebView) {
+        if (!view.settings.javaScriptEnabled) return
+        activeWebViewRef = WeakReference(view)
+        synchronized(installedBridges) {
+            if (installedBridges[view] != true) {
+                view.addJavascriptInterface(JavascriptBridge(view), JS_BRIDGE_NAME)
+                installedBridges[view] = true
+            }
+        }
+        view.evaluateJavascript(DOM_SCANNER, null)
+    }
 
-        var fab = rootContent.findViewWithTag<TextView>(FAB_TAG)
+    private fun captureCandidate(
+        view: WebView,
+        url: String,
+        suppliedHeaders: Map<String, String>,
+        mimeType: String?,
+        resolution: String? = null
+    ) {
+        if (!isHttpUrl(url) || isIgnoredSegment(url)) return
+        view.post {
+            val path = Uri.parse(url).path.orEmpty().lowercase()
+            val effectiveMime = if (mimeType.isNullOrBlank() || !isSupportedMime(mimeType)) {
+                mimeFromUrl(path) ?: mimeType
+            } else {
+                mimeType
+            }
+            if (effectiveMime.isNullOrBlank() || !isSupportedMime(effectiveMime)) {
+                ioExecutor.execute {
+                    val probedMime = probeContentType(url, suppliedHeaders) ?: return@execute
+                    if (isSupportedMime(probedMime)) {
+                        captureCandidate(view, url, suppliedHeaders, probedMime, resolution)
+                    }
+                }
+                return@post
+            }
+
+            val isHls = isHlsMime(effectiveMime) || path.endsWith(".m3u8")
+            val isDash = isDashMime(effectiveMime) || path.endsWith(".mpd")
+            val media = CapturedMedia(
+                url = url,
+                headers = completeHeaders(view, url, suppliedHeaders),
+                isHls = isHls,
+                isDash = isDash,
+                resolution = resolution,
+                mimeType = effectiveMime
+            )
+            val key = "$url|${resolution.orEmpty()}"
+            val inserted = synchronized(lock) {
+                if (capturedMap.containsKey(key)) {
+                    false
+                } else {
+                    capturedMap[key] = media
+                    true
+                }
+            }
+            if (!inserted) return@post
+            activeWebViewRef = WeakReference(view)
+            updateFloatingButton(view)
+            if (media.isHls) {
+                val weakView = WeakReference(view)
+                ioExecutor.execute { parseMasterPlaylist(media, weakView) }
+            }
+        }
+    }
+
+    private fun completeHeaders(
+        view: WebView,
+        url: String,
+        suppliedHeaders: Map<String, String>
+    ): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        result.putAll(suppliedHeaders)
+
+        fun hasHeader(name: String) = result.keys.any { it.equals(name, ignoreCase = true) }
+        fun addIfMissing(name: String, value: String?) {
+            if (!hasHeader(name) && !value.isNullOrBlank()) result[name] = value
+        }
+
+        addIfMissing("Referer", view.url)
+        addIfMissing("User-Agent", view.settings.userAgentString)
+        val cookie = CookieManager.getInstance().getCookie(url)
+        if (!cookie.isNullOrBlank()) {
+            result.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) }?.let(result::remove)
+            result["Cookie"] = cookie
+        }
+        return result.toMap()
+    }
+
+    private fun isHttpUrl(url: String): Boolean =
+        url.startsWith("https://", ignoreCase = true) ||
+            url.startsWith("http://", ignoreCase = true)
+
+    private fun isIgnoredSegment(url: String): Boolean {
+        val path = Uri.parse(url).lastPathSegment.orEmpty().lowercase()
+        return path == "init.mp4" || path.endsWith(".ts") || path.endsWith(".m4s")
+    }
+
+    private fun mimeFromUrl(path: String): String? = when {
+        path.endsWith(".m3u8") || path.endsWith("/master.txt") || path.endsWith("/playlist.txt") ->
+            "application/vnd.apple.mpegurl"
+        path.endsWith(".mp4") -> "video/mp4"
+        path.endsWith(".webm") -> "video/webm"
+        path.endsWith(".mpd") -> "application/dash+xml"
+        else -> null
+    }
+
+    private fun isHlsMime(mimeType: String?): Boolean {
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase()
+        return mime == "application/vnd.apple.mpegurl" ||
+            mime == "application/x-mpegurl" ||
+            mime == "audio/mpegurl"
+    }
+
+    private fun isDashMime(mimeType: String?): Boolean =
+        mimeType?.substringBefore(';')?.trim()?.equals("application/dash+xml", true) == true
+
+    private fun isSupportedMime(mimeType: String): Boolean =
+        isHlsMime(mimeType) || isDashMime(mimeType) ||
+            mimeType.substringBefore(';').trim().startsWith("video/", ignoreCase = true)
+
+    private fun shouldProbe(url: String, headers: Map<String, String>): Boolean {
+        val uri = Uri.parse(url)
+        val path = uri.path.orEmpty().lowercase()
+        val lastSegment = uri.lastPathSegment.orEmpty()
+        val isPlaylistText = lastSegment.endsWith(".txt")
+        val hasNoExtension = !lastSegment.contains('.')
+        if (!isPlaylistText && !hasNoExtension) return false
+
+        val clues = "$path ${uri.encodedQuery.orEmpty()}".lowercase()
+        val accept = headers.entries.firstOrNull {
+            it.key.equals("Accept", ignoreCase = true)
+        }?.value.orEmpty()
+        return isPlaylistText || accept.contains("video") ||
+            clues.containsAny("video", "stream", "playlist", "manifest", "master", "media", "play", "hls")
+    }
+
+    private fun String.containsAny(vararg terms: String): Boolean =
+        terms.any { contains(it) }
+
+    private fun applyMediaHeaders(connection: HttpURLConnection, headers: Map<String, String>) {
+        val allowedHeaders = setOf("referer", "user-agent", "cookie", "accept", "origin")
+        headers.forEach { (name, value) ->
+            if (name.lowercase() in allowedHeaders) connection.setRequestProperty(name, value)
+        }
+    }
+
+    private fun probeContentType(url: String, headers: Map<String, String>): String? {
+        fun probe(method: String): String? {
+            val connection = URL(url).openConnection() as? HttpURLConnection ?: return null
+            try {
+                connection.requestMethod = method
+                connection.connectTimeout = 3500
+                connection.readTimeout = 3500
+                connection.instanceFollowRedirects = true
+                applyMediaHeaders(connection, headers)
+                if (method == "GET") connection.setRequestProperty("Range", "bytes=0-0")
+                val status = connection.responseCode
+                if (status !in 200..399) return null
+                return connection.contentType?.substringBefore(';')?.trim()
+            } catch (_: IOException) {
+                return null
+            } finally {
+                connection.disconnect()
+            }
+        }
+
+        val headType = probe("HEAD")
+        return if (headType != null && isSupportedMime(headType)) headType else probe("GET")
+    }
+
+    private fun parseMasterPlaylist(media: CapturedMedia, viewRef: WeakReference<WebView>) {
+        val connection = try {
+            URL(media.url).openConnection() as? HttpURLConnection ?: return
+        } catch (_: IOException) {
+            return
+        }
+        val variants = mutableListOf<Pair<String, String?>>()
+        try {
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.instanceFollowRedirects = true
+            applyMediaHeaders(connection, media.headers)
+            connection.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                var pendingResolution: String? = null
+                var totalCharacters = 0
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    totalCharacters += line.length
+                    if (totalCharacters > 1_000_000) break
+                    if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                        val resolution = RESOLUTION_REGEX.find(line)?.let {
+                            "${it.groupValues[2]}p"
+                        } ?: NAME_REGEX.find(line)?.groupValues?.get(1)
+                        pendingResolution = resolution ?: "HLS"
+                    } else if (pendingResolution != null && line.isNotBlank() &&
+                        !line.startsWith('#')
+                    ) {
+                        val variantUrl = URI(media.url).resolve(line.trim()).toString()
+                        variants += variantUrl to pendingResolution
+                        pendingResolution = null
+                    }
+                }
+            }
+        } catch (_: IOException) {
+            return
+        } catch (_: URISyntaxException) {
+            return
+        } catch (_: IllegalArgumentException) {
+            return
+        } finally {
+            connection.disconnect()
+        }
+
+        val view = viewRef.get() ?: return
+        variants.forEach { (url, resolution) ->
+            captureCandidate(
+                view,
+                url,
+                media.headers,
+                "application/vnd.apple.mpegurl",
+                resolution
+            )
+        }
+    }
+
+    class JavascriptBridge(view: WebView) {
+        private val viewRef = WeakReference(view)
+
+        @JavascriptInterface
+        fun onVideoDetected(url: String, mimeType: String?) {
+            val view = viewRef.get() ?: return
+            view.post {
+                captureCandidate(view, url, emptyMap(), mimeType)
+            }
+        }
+    }
+
+    private val DOM_SCANNER = """
+        (function() {
+          var seen = new Set();
+          function send(url, type) {
+            if (!url || seen.has(url) || !/^https?:/i.test(url)) return;
+            seen.add(url);
+            try { $JS_BRIDGE_NAME.onVideoDetected(url, type || ''); } catch (e) {}
+          }
+          function scan(doc) {
+            if (!doc) return;
+            doc.querySelectorAll('video').forEach(function(video) {
+              send(video.currentSrc, video.getAttribute('type'));
+              video.querySelectorAll('source').forEach(function(source) {
+                send(source.src, source.type);
+              });
+            });
+            doc.querySelectorAll('source').forEach(function(source) {
+              send(source.src, source.type);
+            });
+            doc.querySelectorAll('iframe').forEach(function(frame) {
+              try { scan(frame.contentDocument); } catch (e) {}
+            });
+          }
+          scan(document);
+          var observer = new MutationObserver(function() { scan(document); });
+          if (document.documentElement) {
+            observer.observe(document.documentElement, {
+              childList: true, subtree: true, attributes: true, attributeFilter: ['src']
+            });
+          }
+          var timer = setInterval(function() { scan(document); }, 1500);
+          setTimeout(function() { clearInterval(timer); observer.disconnect(); }, 60000);
+        })();
+    """.trimIndent()
+
+    private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
+    private val NAME_REGEX = Regex("NAME=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+
+    private fun updateFloatingButton(webView: WebView) {
+        val count = getCapturedList().size
+        val activity = webView.context.findActivity() ?: return
+        val decorView = activity.window.decorView as? ViewGroup ?: return
+
+        var fab = decorView.findViewWithTag<TextView>(FAB_TAG)
         if (count == 0) {
             fab?.visibility = View.GONE
             return
         }
 
         if (fab == null) {
-            fab = createDraggableFab(webView, rootContent)
-            rootContent.addView(fab)
+            fab = createDraggableFab(webView, decorView)
+            decorView.addView(fab)
         }
 
         currentFabRef = WeakReference(fab)
@@ -128,7 +418,7 @@ object VideoGrabberHelper {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(16), dp(10), dp(16), dp(10))
-            elevation = dp(8).toFloat()
+            elevation = dp(1000).toFloat()
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(24).toFloat()
@@ -180,7 +470,7 @@ object VideoGrabberHelper {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!isDragging) {
-                        showBottomSheet(webView)
+                        activeWebViewRef?.get()?.let(::showBottomSheet)
                     }
                     true
                 }
@@ -215,7 +505,7 @@ object VideoGrabberHelper {
         }
 
         val titleText = TextView(context).apply {
-            text = "Video Terdeteksi (${snapshot.size})"
+            text = "${webView.title.orEmpty().ifBlank { "Halaman" }} · Video (${snapshot.size})"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
@@ -278,7 +568,11 @@ object VideoGrabberHelper {
             }
 
             val badgeText = TextView(context).apply {
-                text = if (media.isHls) "#${index + 1} • M3U8 (Gabung MP4)" else "#${index + 1} • MP4 Langsung"
+                text = when {
+                    media.isHls -> "#${index + 1} • [M3U8 ${media.resolution ?: "Auto"} -> MP4]"
+                    media.isDash -> "#${index + 1} • [MPD -> MP4]"
+                    else -> "#${index + 1} • [${directLabel(media)}]"
+                }
                 setTextColor(if (media.isHls) Color.parseColor("#81C784") else Color.parseColor("#64B5F6"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -309,7 +603,7 @@ object VideoGrabberHelper {
                 }
                 setOnClickListener {
                     sheetDialog.dismiss()
-                    startDownload(context.applicationContext, media, rawTitle, index + 1)
+                    startDownload(context, media, rawTitle, index + 1)
                 }
             }
 
@@ -326,124 +620,305 @@ object VideoGrabberHelper {
     }
 
     fun startDownload(context: Context, media: CapturedMedia, title: String, index: Int) {
-        val fileName = "${title}_$index.mp4"
-        if (media.isHls) {
-            downloadAndMergeHls(context, media, fileName)
+        val safeTitle = title.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_')
+            .ifBlank { "Lightning_Video" }
+        val extension = if (media.isHls || media.isDash) "mp4" else directExtension(media)
+        val fileName = "${safeTitle}_$index.$extension"
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            val activity = context.findActivity()
+            if (activity == null) {
+                Toast.makeText(context, "Izin penyimpanan tidak tersedia", Toast.LENGTH_LONG).show()
+                return
+            }
+            PermissionX.init(activity)
+                .permissions(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                .request { allGranted, _, _ ->
+                    if (allGranted) performDownload(context.applicationContext, media, fileName)
+                    else Toast.makeText(context, "Izin penyimpanan ditolak", Toast.LENGTH_LONG).show()
+                }
+            return
+        }
+
+        requestNotificationPermission(context, media, fileName)
+    }
+
+    private fun requestNotificationPermission(context: Context, media: CapturedMedia, fileName: String) {
+        if ((!media.isHls && !media.isDash) ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            performDownload(context.applicationContext, media, fileName)
+            return
+        }
+
+        val activity = context.findActivity()
+        if (activity == null) {
+            performDownload(context.applicationContext, media, fileName)
+            return
+        }
+        PermissionX.init(activity)
+            .permissions(Manifest.permission.POST_NOTIFICATIONS)
+            .request { granted, _, _ ->
+                if (!granted) {
+                    Toast.makeText(
+                        context,
+                        "Notifikasi progres tidak diizinkan",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                performDownload(context.applicationContext, media, fileName)
+            }
+    }
+
+    private fun performDownload(context: Context, media: CapturedMedia, fileName: String) {
+        if (media.isHls || media.isDash) {
+            downloadAndMergeStream(context, media, fileName)
         } else {
-            downloadDirectMp4(context, media, fileName)
+            downloadDirectMedia(context, media, fileName)
         }
     }
 
-    private fun downloadDirectMp4(context: Context, media: CapturedMedia, fileName: String) {
+    private fun downloadDirectMedia(context: Context, media: CapturedMedia, fileName: String) {
         try {
             val req = DownloadManager.Request(Uri.parse(media.url))
-            media.headers.forEach { (key, value) -> req.addRequestHeader(key, value) }
+            val requestHeaders = LinkedHashMap(media.headers)
             val cookie = CookieManager.getInstance().getCookie(media.url)
-            if (!cookie.isNullOrEmpty()) req.addRequestHeader("Cookie", cookie)
+            if (!cookie.isNullOrBlank() &&
+                requestHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }
+            ) {
+                requestHeaders["Cookie"] = cookie
+            }
+            requestHeaders.forEach { (key, value) -> req.addRequestHeader(key, value) }
 
             req.setTitle(fileName)
+            req.setMimeType(media.mimeType ?: if (fileName.endsWith(".webm")) "video/webm" else "video/mp4")
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
 
             val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-            dm?.enqueue(req)
-            Toast.makeText(context, "Mengunduh MP4: $fileName", Toast.LENGTH_SHORT).show()
+                ?: throw IllegalStateException("Download Manager tidak tersedia")
+            dm.enqueue(req)
+            Toast.makeText(context, "Mengunduh: $fileName", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(context, "Gagal unduh: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
-    @OptIn(UnstableApi::class)
-    private fun downloadAndMergeHls(context: Context, media: CapturedMedia, fileName: String) {
-        Handler(Looper.getMainLooper()).post {
-            try {
-                createNotificationChannel(context)
-                val notifId = (System.currentTimeMillis() % 10000).toInt()
-                val notifManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private fun downloadAndMergeStream(context: Context, media: CapturedMedia, fileName: String) {
+        val outputFile = try {
+            val directory = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                File(context.cacheDir, "video-grabber")
+            } else {
+                @Suppress("DEPRECATION")
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            }
+            if (!directory.exists() && !directory.mkdirs()) {
+                throw IOException("Tidak dapat membuat folder unduhan")
+            }
+            File(directory, fileName).apply {
+                if (exists() && !delete()) throw IOException("Tidak dapat mengganti file lama")
+            }
+        } catch (e: IOException) {
+            Toast.makeText(context, "Gagal menyiapkan unduhan: ${e.message}", Toast.LENGTH_LONG).show()
+            return
+        }
 
-                val notifBuilder = NotificationCompat.Builder(context, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_download)
-                    .setContentTitle("Menggabungkan Video HLS")
-                    .setContentText("Memproses: $fileName")
-                    .setOngoing(true)
-                    .setProgress(0, 0, true)
+        createNotificationChannel(context)
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (notificationManager == null) {
+            Toast.makeText(context, "Layanan notifikasi tidak tersedia", Toast.LENGTH_LONG).show()
+            return
+        }
+        val notificationId = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("Menggabungkan video")
+            .setContentText("Memulai: $fileName")
+            .setOngoing(true)
+            .setProgress(0, 0, true)
+        notificationManager.notify(notificationId, notification.build())
+        Toast.makeText(context, "Mulai menggabungkan: $fileName", Toast.LENGTH_SHORT).show()
 
-                notifManager.notify(notifId, notifBuilder.build())
-                Toast.makeText(context, "Mulai mengunduh & menggabungkan: $fileName", Toast.LENGTH_SHORT).show()
+        val requestHeaders = LinkedHashMap(media.headers)
+        val cookie = CookieManager.getInstance().getCookie(media.url)
+        if (!cookie.isNullOrBlank()) {
+            requestHeaders.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) }
+                ?.let(requestHeaders::remove)
+            requestHeaders["Cookie"] = cookie
+        }
+        val selectedHeaders = listOf("Referer", "User-Agent", "Cookie").mapNotNull { name ->
+            requestHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+                ?.let { name to it.value }
+        }
+        val arguments = mutableListOf("-y")
+        if (selectedHeaders.isNotEmpty()) {
+            val headerBlock = selectedHeaders.joinToString(separator = "\r\n", postfix = "\r\n") {
+                "${it.first}: ${it.second}"
+            }
+            arguments.addAll(listOf("-headers", headerBlock))
+        }
+        arguments.addAll(listOf("-i", media.url, "-c", "copy"))
+        if (media.isHls) arguments.addAll(listOf("-bsf:a", "aac_adtstoasc"))
+        arguments.addAll(listOf("-movflags", "+faststart", outputFile.absolutePath))
 
-                val requestProperties = mutableMapOf<String, String>()
-                media.headers.forEach { (k, v) ->
-                    if (!k.equals("User-Agent", ignoreCase = true)) {
-                        requestProperties[k] = v
+        val lastProgressUpdate = AtomicLong(0L)
+        try {
+            FFmpegKit.executeWithArgumentsAsync(
+                arguments.toTypedArray(),
+                { session ->
+                    if (ReturnCode.isSuccess(session.returnCode)) {
+                        ioExecutor.execute {
+                            try {
+                                if (!outputFile.isFile || outputFile.length() == 0L) {
+                                    throw IOException("FFmpeg menghasilkan file kosong")
+                                }
+                                publishOutput(context, outputFile, fileName)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) outputFile.delete()
+                                Handler(Looper.getMainLooper()).post {
+                                    notificationManager.notify(
+                                        notificationId,
+                                        notification
+                                            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                                            .setContentTitle("Unduhan selesai")
+                                            .setContentText("Tersimpan di Download: $fileName")
+                                            .setOngoing(false)
+                                            .setProgress(0, 0, false)
+                                            .build()
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "Tersimpan di Download: $fileName",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            } catch (e: Exception) {
+                                Handler(Looper.getMainLooper()).post {
+                                    notificationManager.notify(
+                                        notificationId,
+                                        notification
+                                            .setSmallIcon(android.R.drawable.stat_notify_error)
+                                            .setContentTitle("Gagal menyimpan video")
+                                            .setContentText(e.localizedMessage ?: "Kesalahan penyimpanan")
+                                            .setOngoing(false)
+                                            .setProgress(0, 0, false)
+                                            .build()
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "Gagal menyimpan video: ${e.message}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                    } else {
+                        outputFile.delete()
+                        Handler(Looper.getMainLooper()).post {
+                            notificationManager.notify(
+                                notificationId,
+                                notification
+                                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                                    .setContentTitle("Gagal menggabungkan video")
+                                    .setContentText("FFmpeg berhenti (${session.returnCode})")
+                                    .setOngoing(false)
+                                    .setProgress(0, 0, false)
+                                    .build()
+                            )
+                            Toast.makeText(context, "Gagal memproses stream video", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                null,
+                { statistics ->
+                    val now = System.currentTimeMillis()
+                    val previous = lastProgressUpdate.get()
+                    if (now - previous >= 1000 && lastProgressUpdate.compareAndSet(previous, now)) {
+                        val elapsedSeconds = (statistics.time / 1000).toLong()
+                        Handler(Looper.getMainLooper()).post {
+                            notificationManager.notify(
+                                notificationId,
+                                notification
+                                    .setContentText("Diproses: ${elapsedSeconds}s · $fileName")
+                                    .setProgress(0, 0, true)
+                                    .build()
+                            )
+                        }
                     }
                 }
-                val cookie = CookieManager.getInstance().getCookie(media.url)
-                if (!cookie.isNullOrEmpty()) {
-                    requestProperties["Cookie"] = cookie
-                }
-                val userAgent = media.headers.entries
-                    .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-                    ?: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-
-                val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-                    .setUserAgent(userAgent)
-                    .setDefaultRequestProperties(requestProperties)
-                    .setAllowCrossProtocolRedirects(true)
-
-                val hlsMediaSourceFactory = HlsMediaSource.Factory(httpDataSourceFactory)
-                val assetLoaderFactory = ExoPlayerAssetLoader.Factory(
-                    context,
-                    DefaultDecoderFactory.Builder(context).build(),
-                    Clock.DEFAULT,
-                    hlsMediaSourceFactory
-                )
-
-                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                if (!downloadsDir.exists()) downloadsDir.mkdirs()
-                val outputFile = File(downloadsDir, fileName)
-                if (outputFile.exists()) outputFile.delete()
-
-                val mediaItem = MediaItem.Builder()
-                    .setUri(Uri.parse(media.url))
-                    .setMimeType(MimeTypes.APPLICATION_M3U8)
+            )
+        } catch (e: Exception) {
+            notificationManager.notify(
+                notificationId,
+                notification
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("Gagal memulai FFmpeg")
+                    .setContentText(e.localizedMessage ?: "Kesalahan tidak diketahui")
+                    .setOngoing(false)
+                    .setProgress(0, 0, false)
                     .build()
-
-                val transformer = Transformer.Builder(context)
-                    .setAssetLoaderFactory(assetLoaderFactory)
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                            notifBuilder
-                                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                                .setContentTitle("Selesai: $fileName")
-                                .setContentText("Tersimpan di folder Download")
-                                .setOngoing(false)
-                                .setProgress(0, 0, false)
-                            notifManager.notify(notifId, notifBuilder.build())
-                            Toast.makeText(context, "Selesai disimpan: $fileName", Toast.LENGTH_LONG).show()
-                        }
-
-                        override fun onError(
-                            composition: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            notifBuilder
-                                .setSmallIcon(android.R.drawable.stat_notify_error)
-                                .setContentTitle("Gagal Menggabungkan")
-                                .setContentText(exportException.localizedMessage ?: "Error tidak diketahui")
-                                .setOngoing(false)
-                                .setProgress(0, 0, false)
-                            notifManager.notify(notifId, notifBuilder.build())
-                            Toast.makeText(context, "Gagal M3U8: ${exportException.message}", Toast.LENGTH_LONG).show()
-                        }
-                    })
-                    .build()
-
-                transformer.start(mediaItem, outputFile.absolutePath)
-            } catch (e: Exception) {
-                Toast.makeText(context, "Error Transformer: ${e.message}", Toast.LENGTH_LONG).show()
-            }
+            )
+            Toast.makeText(context, "Gagal memulai FFmpeg: ${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun publishOutput(context: Context, outputFile: File, fileName: String): Uri {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return Uri.fromFile(outputFile)
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val destination = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Tidak dapat membuat file di folder Download")
+        try {
+            val output = resolver.openOutputStream(destination, "w")
+                ?: throw IOException("Tidak dapat membuka file unduhan")
+            outputFile.inputStream().use { input ->
+                output.use { stream -> input.copyTo(stream) }
+            }
+            val completed = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(destination, completed, null, null)
+            return destination
+        } catch (e: Exception) {
+            resolver.delete(destination, null, null)
+            throw e
+        }
+    }
+
+    private fun directExtension(media: CapturedMedia): String {
+        val path = Uri.parse(media.url).path.orEmpty().lowercase()
+        val mimeSubtype = media.mimeType?.substringBefore(';')?.substringAfter('/')?.lowercase()
+        return when {
+            path.endsWith(".webm") || mimeSubtype == "webm" -> "webm"
+            path.endsWith(".mov") || mimeSubtype == "quicktime" -> "mov"
+            path.endsWith(".mkv") || mimeSubtype == "x-matroska" -> "mkv"
+            path.endsWith(".ogv") || mimeSubtype == "ogg" -> "ogv"
+            path.endsWith(".mpg") || mimeSubtype == "mpeg" -> "mpg"
+            else -> "mp4"
+        }
+    }
+
+    private fun directLabel(media: CapturedMedia): String =
+        directExtension(media).uppercase()
+
+    private fun Context.findActivity(): Activity? {
+        var current: Context = this
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            val next = current.baseContext
+            if (next === current) return null
+            current = next
+        }
+        return current as? Activity
     }
 
     private fun createNotificationChannel(context: Context) {

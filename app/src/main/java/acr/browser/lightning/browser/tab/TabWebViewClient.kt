@@ -183,6 +183,7 @@ class TabWebViewClient @AssistedInject constructor(
 
     override fun onPageFinished(view: WebView, url: String) {
         super.onPageFinished(view, url)
+        VideoGrabberHelper.scanPage(view)
         tabCoroutineScope.launch {
             urlSharedFlow.emit(url)
             goBackSharedFlow.emit(view.canGoBack())
@@ -323,11 +324,11 @@ class TabWebViewClient @AssistedInject constructor(
         view: WebView,
         request: WebResourceRequest
     ): WebResourceResponse? {
-        VideoGrabberHelper.checkAndNotify(view, request)
         if (shouldBlockRequest(currentUrl, request.url)) {
             val empty = ByteArrayInputStream(emptyResponseByteArray)
             return WebResourceResponse(BLOCKED_RESPONSE_MIME_TYPE, BLOCKED_RESPONSE_ENCODING, empty)
         }
+        VideoGrabberHelper.checkAndNotify(view, request)
         return if (request.url.path?.startsWith(files.path) == true) {
             filesStoragePathHandler.handle(request.url.path!!.substring(files.path.length))
         } else if (request.url.path?.startsWith(cache.path) == true) {
