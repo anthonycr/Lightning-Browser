@@ -22,6 +22,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.ExoPlayerAssetLoader
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
@@ -168,6 +169,7 @@ object VideoGrabberHelper {
                     .setAllowCrossProtocolRedirects(true)
 
                 val hlsMediaSourceFactory = HlsMediaSource.Factory(httpDataSourceFactory)
+                val assetLoaderFactory = ExoPlayerAssetLoader.Factory(context, hlsMediaSourceFactory)
 
                 val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 if (!downloadsDir.exists()) downloadsDir.mkdirs()
@@ -180,7 +182,7 @@ object VideoGrabberHelper {
                     .build()
 
                 val transformer = Transformer.Builder(context)
-                    .setMediaSourceFactory(hlsMediaSourceFactory)
+                    .setAssetLoaderFactory(assetLoaderFactory)
                     .addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             notifBuilder
