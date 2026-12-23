@@ -209,7 +209,7 @@ licensee {
 
     allow(SpdxId.Apache_20)
     allow(SpdxId.BSD_3_Clause)
-    allow(SpdxId.LGPL_3_0)
+    allow(SpdxId.LGPL_3_0_only)
     allowUrl("https://jsoup.org/license")
 }
 
