@@ -164,6 +164,7 @@ class TabWebViewClient @AssistedInject constructor(
 
     override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
+        VideoGrabberHelper.clear()
         updateUrl(url)
         tabCoroutineScope.launch {
             startedSharedFlow.emit(Unit)
@@ -182,6 +183,7 @@ class TabWebViewClient @AssistedInject constructor(
 
     override fun onPageFinished(view: WebView, url: String) {
         super.onPageFinished(view, url)
+        VideoGrabberHelper.scanPage(view)
         tabCoroutineScope.launch {
             urlSharedFlow.emit(url)
             goBackSharedFlow.emit(view.canGoBack())
@@ -196,7 +198,6 @@ class TabWebViewClient @AssistedInject constructor(
         })
     }
 
-
     override fun onScaleChanged(view: WebView, oldScale: Float, newScale: Float) {
         if (view.isShown && tabSettings.textReflowEnabled) {
             if (isReflowRunning)
@@ -208,7 +209,6 @@ class TabWebViewClient @AssistedInject constructor(
                     view.evaluateJavascript(textReflow.provideJs()) { isReflowRunning = false }
                 }, 100)
             }
-
         }
     }
 
@@ -328,6 +328,7 @@ class TabWebViewClient @AssistedInject constructor(
             val empty = ByteArrayInputStream(emptyResponseByteArray)
             return WebResourceResponse(BLOCKED_RESPONSE_MIME_TYPE, BLOCKED_RESPONSE_ENCODING, empty)
         }
+        VideoGrabberHelper.checkAndNotify(view, request)
         return if (request.url.path?.startsWith(files.path) == true) {
             filesStoragePathHandler.handle(request.url.path!!.substring(files.path.length))
         } else if (request.url.path?.startsWith(cache.path) == true) {

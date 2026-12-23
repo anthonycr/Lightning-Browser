@@ -126,11 +126,10 @@ dependencies {
     val datastore = "1.3.0"
     val coil = "3.7.0"
     val coroutines = "1.11.0"
-    val leakcanary = "2.14"
     val lifecycle = "2.11.1"
     val serialization = "1.13.0"
     val appcompat = "1.8.0"
-
+    implementation("com.moizhassan.ffmpeg:ffmpeg-kit-16kb:6.1.1")
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.activity:activity:1.13.0")
     implementation("androidx.activity:activity-compose:1.13.0")
@@ -178,12 +177,8 @@ dependencies {
     implementation("org.jsoup:jsoup:1.24.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
-    debugImplementation("com.squareup.leakcanary:leakcanary-android-core:$leakcanary")
-    debugImplementation("com.squareup.leakcanary:shark:$leakcanary")
 
     compileOnly("javax.annotation:jsr250-api:1.0")
-
-    debugRuntimeOnly("com.squareup.leakcanary:leakcanary-android:$leakcanary")
 
     testImplementation("app.cash.turbine:turbine:1.2.1")
     testImplementation("junit:junit:4.13.2")
@@ -214,6 +209,7 @@ licensee {
 
     allow(SpdxId.Apache_20)
     allow(SpdxId.BSD_3_Clause)
+    allow(SpdxId.LGPL_3_0_only)
     allowUrl("https://jsoup.org/license")
 }
 

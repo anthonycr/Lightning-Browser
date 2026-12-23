@@ -1,0 +1,27 @@
+name: Build
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Build Debug APK
+        run: ./gradlew assembleLightningPlusDebug --write-locks
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightningBrowser-Sniffer
+          path: app/build/outputs/apk/lightningPlus/debug/*.apk
