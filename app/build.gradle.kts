@@ -130,7 +130,11 @@ dependencies {
     val lifecycle = "2.11.1"
     val serialization = "1.13.0"
     val appcompat = "1.8.0"
-
+    val media3Version = "1.5.1"
+    
+    implementation("androidx.media3:media3-transformer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.activity:activity:1.13.0")
     implementation("androidx.activity:activity-compose:1.13.0")
